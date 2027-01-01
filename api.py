@@ -1,4 +1,4 @@
-import shutil
+import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -7,12 +7,13 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from app import (
-    DATA_DIR,
     ask_question,
     create_rag_chain,
     create_vectorstore,
     get_api_key,
-    index_documents,
+    load_documents,
+    make_chunk_id,
+    split_documents,
 )
 
 # Shared RAG components initialized when the API starts
@@ -24,12 +25,6 @@ async def lifespan(app: FastAPI):
     """Initialize Gemini, ChromaDB, and the RAG chain on startup."""
     api_key = get_api_key()
     vectorstore = create_vectorstore(api_key)
-    # Load the sample PDF from the repo so the chatbot is never empty
-    sample = Path(__file__).parent / "techzone_data.pdf"
-    if sample.exists():
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        shutil.copy(sample, DATA_DIR / sample.name)
-    index_documents(vectorstore)
     chain = create_rag_chain(api_key)
 
     state["vectorstore"] = vectorstore
@@ -38,7 +33,7 @@ async def lifespan(app: FastAPI):
     state.clear()
 
 
-app = FastAPI(title="TechZone RAG Chatbot API", lifespan=lifespan)
+app = FastAPI(title="PDF Chatbot API", lifespan=lifespan)
 
 
 class PredictRequest(BaseModel):
@@ -92,10 +87,10 @@ PAGE = """<!doctype html>
 </style>
 </head>
 <body>
-<h2>RAG Chatbot</h2>
+<h2>Chat with your PDF</h2>
 <div class="card">
   <div class="row"><input type="file" id="file" accept=".pdf,.txt"><button id="up">Upload</button></div>
-  <small id="status"></small>
+  <small id="status">Upload a PDF or TXT file to start.</small>
 </div>
 <div class="card" id="chat"></div>
 <div class="row"><input id="q" placeholder="Ask about your document..."><button id="send">Send</button></div>
@@ -131,7 +126,7 @@ async function ask() {
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({question})
     });
-    reply.textContent = data.answer + (data.sources.length ? "\\n\\nSources: " + data.sources.join("; ") : "");
+    reply.textContent = data.answer.replaceAll("**", "") + (data.sources.length ? "\\n\\nSources: " + data.sources.join("; ") : "");
   } catch (e) {
     reply.textContent = "Error: " + e.message;
   }
@@ -192,26 +187,35 @@ def predict(request: PredictRequest):
 
 
 @app.post("/upload")
-async def upload_document(file: UploadFile = File(...)):
-    """Upload a PDF or TXT file, save it to data/, and index it in ChromaDB."""
+def upload_document(file: UploadFile = File(...)):
+    """Upload a PDF or TXT file. It replaces the previously indexed document."""
     filename = Path(file.filename or "").name
-    suffix = Path(filename).suffix.lower()
-    if not filename or suffix not in {".pdf", ".txt"}:
-        raise HTTPException(
-            status_code=400,
-            detail="Only .pdf and .txt files are supported.",
-        )
+    if Path(filename).suffix.lower() not in {".pdf", ".txt"}:
+        raise HTTPException(status_code=400, detail="Only .pdf and .txt files are supported.")
 
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    destination = DATA_DIR / filename
+    # Read the file in a temporary folder, which is deleted afterwards
+    with tempfile.TemporaryDirectory() as folder:
+        (Path(folder) / filename).write_bytes(file.file.read())
+        try:
+            chunks = split_documents(load_documents(Path(folder)))
+        except Exception:
+            raise HTTPException(status_code=400, detail="Could not read this file.")
 
-    content = await file.read()
-    destination.write_bytes(content)
+    if not chunks:
+        raise HTTPException(status_code=400, detail="No text found. Scanned PDFs are not supported.")
 
-    index_documents(state["vectorstore"])
+    vectorstore = state["vectorstore"]
+    old_ids = set(vectorstore.get()["ids"])
+    new_ids = [make_chunk_id(chunk) for chunk in chunks]
+    vectorstore.add_documents(documents=chunks, ids=new_ids)
+
+    # Remove the previous document only after the new one is saved
+    stale = list(old_ids - set(new_ids))
+    if stale:
+        vectorstore.delete(ids=stale)
 
     return {
-        "message": f"Uploaded and indexed '{filename}'.",
+        "message": f"Ready. Ask questions about '{filename}'.",
         "filename": filename,
-        "indexed_chunks": state["vectorstore"]._collection.count(),
+        "indexed_chunks": vectorstore._collection.count(),
     }
